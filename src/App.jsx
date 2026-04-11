@@ -19,16 +19,44 @@ function guessUnit(n){
   if(/level|_cm$/.test(n))return'cm';
   return'unit';
 }
+/* Improved regex parser — catches float/double/int/long vars, sensor reads, and map() results */
 function regexParse(code){
   const seen=new Set(),vars=[];
-  const re=/\bfloat\s+([a-zA-Z_]\w*)\s*=/g; let m;
-  while((m=re.exec(code))!==null){
-    const n=m[1];
-    if(seen.has(n))continue;
-    if(/^(i|j|k|v|x|y|n|t|val|raw|buf|len|err|code|volt|tmp|result|prev|phV|tdsV|doV)$/.test(n))continue;
+  const SKIP=/^(i|j|k|v|x|y|n|t|s|c|d|val|raw|buf|len|err|code|volt|tmp|result|prev|phV|tdsV|doV|pin|attempts|depth|start|count|idx|num|ret|status|attempts|t2|h2|sensor|reading)$/;
+
+  // Pass 1: float/double/int/long variable declarations with assignment
+  const declRe=/\b(float|double|int|long)\s+([a-zA-Z_]\w*)\s*=/g;
+  let m;
+  while((m=declRe.exec(code))!==null){
+    const n=m[2];
+    if(seen.has(n)||SKIP.test(n))continue;
+    // Skip obvious non-sensor vars: pin numbers, thresholds named *pin*, *delay*, *max*, *min*, *cal*
+    if(/pin$|delay|maxheat|minhumid|maxsoil|minsoil|minwater|maxwater|cal$|threshold|interval/i.test(n))continue;
     seen.add(n);
     vars.push({name:n,label:n.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase()),unit:guessUnit(n)});
   }
+
+  // Pass 2: variables assigned from sensor reads (dht.read*, analogRead, bme.*, etc.)
+  const readRe=/([a-zA-Z_]\w*)\s*=\s*(?:dht\.\w+|bme\.\w+|sht\.\w+|analogRead|digitalRead|map\s*\(|Wire\.|sensors\.getTempC|tds\.|ph\.|ds\.|BH\w*\.)\s*[(\w]/g;
+  while((m=readRe.exec(code))!==null){
+    const n=m[1];
+    if(seen.has(n)||SKIP.test(n))continue;
+    if(/pin$|delay|maxheat|minhumid|cal$|threshold/i.test(n))continue;
+    seen.add(n);
+    vars.push({name:n,label:n.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase()),unit:guessUnit(n)});
+  }
+
+  // Pass 3: sendData() call arguments if it exists
+  const sendMatch=code.match(/sendData\s*\(([^)]+)\)/);
+  if(sendMatch){
+    sendMatch[1].split(',').map(s=>s.trim()).forEach(n=>{
+      if(n&&!seen.has(n)&&!SKIP.test(n)&&/^[a-zA-Z_]\w*$/.test(n)){
+        seen.add(n);
+        vars.push({name:n,label:n.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase()),unit:guessUnit(n)});
+      }
+    });
+  }
+
   const is86=/ESP8266|NodeMCU/i.test(code);
   return{boardName:is86?'ESP8266 NodeMCU':'ESP32',wifiLib:is86?'ESP8266WiFi.h':'WiFi.h',
     httpLib:is86?'ESP8266HTTPClient.h':'HTTPClient.h',variables:vars,source:'regex'};
@@ -37,30 +65,81 @@ async function analyzeCode(code){
   try{
     const res=await fetch("https://api.anthropic.com/v1/messages",{
       method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:600,
+      body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:800,
         messages:[{role:"user",content:
-          'Analyze Arduino/ESP code. Reply ONLY raw JSON:\n{"board":"esp32","boardName":"ESP32","wifiLib":"WiFi.h","httpLib":"HTTPClient.h","variables":[{"name":"temperature_c","label":"Temperature","unit":"°C"}]}\nFind float sensor vars. board=esp32|esp8266.\nCODE:\n'+code.slice(0,1800)
+          'You are analyzing Arduino/ESP sensor code. Extract ALL sensor variables that should be sent to an API database.\n'+
+          'Include: temperature, humidity, soil moisture, water level, light, CO2, pH, turbidity, dissolved oxygen, and similar sensor readings.\n'+
+          'Exclude: pin numbers, thresholds (min/max), calibration values, delay times, loop counters.\n'+
+          'Reply with ONLY a raw JSON object (no markdown, no explanation):\n'+
+          '{"board":"esp32","boardName":"ESP32","wifiLib":"WiFi.h","httpLib":"HTTPClient.h","variables":[{"name":"temperature_c","label":"Temperature","unit":"°C"},{"name":"humidity_pct","label":"Humidity","unit":"%"}]}\n'+
+          'board must be "esp32" or "esp8266". Use exact variable names from the code.\n'+
+          'CODE:\n'+code.slice(0,2500)
         }]})});
     const d=await res.json();
     const txt=(d.content||[]).map(c=>c.text||'').join('').trim();
-    const s=txt.indexOf('{'),e=txt.lastIndexOf('}');
-    if(s>-1&&e>-1){const r=JSON.parse(txt.slice(s,e+1));if(r.variables?.length>0)return{...r,source:'ai'};}
+    // Try to find JSON block — handle markdown fences too
+    const clean=txt.replace(/```json|```/g,'').trim();
+    const s=clean.indexOf('{'),e=clean.lastIndexOf('}');
+    if(s>-1&&e>-1){
+      const r=JSON.parse(clean.slice(s,e+1));
+      if(r.variables?.length>0)return{...r,source:'ai'};
+    }
   }catch(_){}
+  // Always fall back to improved regex
   return regexParse(code);
 }
 
-/* ── IP EXTRACTOR (from App2) ───────────────────────────── */
+/* ── IP EXTRACTOR ──────────────────────────────────────── */
+// Returns array of all valid private IPv4 addresses found in text
+function extractAllIPv4(text){
+  // Match complete IPv4 addresses: 4 octets each 0-255, not preceded/followed by digits or dots
+  const re=/(?<![.\d])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![.\d])/g;
+  const allFound=new Set();
+  let m;
+  while((m=re.exec(text))!==null){
+    const ip=m[1];
+    const parts=ip.split('.').map(Number);
+    // Valid IP: each octet 0-255
+    if(parts.some(p=>p>255))continue;
+    // Include private ranges + common hotspot IPs
+    const [a,b]=parts;
+    if(a===10||a===172&&b>=16&&b<=31||(a===192&&b===168)){
+      if(!ip.endsWith('.255')&&!ip.endsWith('.0'))allFound.add(ip);
+    }
+    // Also include ANY non-loopback IP if user pasted raw IP directly
+  }
+  // Also try: user typed a raw IP directly (no context)
+  const trimmed=text.trim();
+  if(/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(trimmed)){
+    const parts=trimmed.split('.').map(Number);
+    if(!parts.some(p=>p>255))allFound.add(trimmed);
+  }
+  return [...allFound];
+}
+// Legacy single-return for backward compat
 function extractIPv4(text){
-  const matches=text.match(/(?:IPv4[^:]*:\s*|^|\s)((?:10|172(?:\.(?:1[6-9]|2\d|3[01]))|192\.168)\.\d+\.\d+)/gim);
-  if(!matches) return null;
-  const ips=matches.map(m=>m.replace(/IPv4[^:]*:\s*/i,'').trim()).filter(ip=>!ip.endsWith('.1.1'));
-  return ips[0]||null;
+  const all=extractAllIPv4(text);
+  return all[0]||null;
 }
 
-/* ── CODE GENERATORS ───────────────────────────────────── */
+/* Sanitize variable name to a valid SQL/C# identifier */
+function sanitizeName(n){
+  // Remove any non-alphanumeric/underscore characters, ensure starts with letter
+  return n.replace(/[^a-zA-Z0-9_]/g,'_').replace(/^([^a-zA-Z_])/,'_$1');
+}
+
 function genSQL(vars,db){
-  const cols=vars.map(v=>'    '+v.name.padEnd(24)+' FLOAT').join(',\n');
-  const spcols=vars.flatMap(v=>['    '+(v.name+'_min').padEnd(26)+' FLOAT','    '+(v.name+'_max').padEnd(26)+' FLOAT']).join(',\n');
+  const safeCols=vars.map(v=>{
+    const col=sanitizeName(v.name);
+    return'    ['+col+']'+' '.repeat(Math.max(1,24-col.length))+'FLOAT';
+  }).join(',\n');
+  const spcols=vars.flatMap(v=>{
+    const col=sanitizeName(v.name);
+    return[
+      '    ['+(col+'_min')+']'+' '.repeat(Math.max(1,26-(col+'_min').length))+'FLOAT',
+      '    ['+(col+'_max')+']'+' '.repeat(Math.max(1,26-(col+'_max').length))+'FLOAT',
+    ];
+  }).join(',\n');
   return [
     '-- '+BRAND,
     '-- SSMS: New Query -> Paste -> F5',
@@ -75,7 +154,7 @@ function genSQL(vars,db){
     'CREATE TABLE SensorReadings (',
     '    Id          INT IDENTITY(1,1) PRIMARY KEY,',
     '    ReadingTime DATETIME2 DEFAULT SYSDATETIME(),',
-    cols,
+    safeCols,
     ');',
     'GO',
     '',
@@ -157,11 +236,12 @@ function genLaunchSettings(){
   ].join('\n');
 }
 
-function genModel(vars){
-  const props=vars.map(v=>'        public float? '+toP(v.name)+' { get; set; }  // '+v.unit).join('\n');
+function genModel(vars,projName){
+  const ns=projName||'SmartFarmAPI';
+  const props=vars.map(v=>'        public float? '+toP(sanitizeName(v.name))+' { get; set; }  // '+v.unit+' | JSON key: '+sanitizeName(v.name)).join('\n');
   return [
     'using System;',
-    'namespace SmartFarmAPI.Models {',
+    'namespace '+ns+'.Models {',
     '    public class SensorReading {',
     '        public int Id { get; set; }',
     '        public DateTime ReadingTime { get; set; } = DateTime.Now;',
@@ -171,11 +251,15 @@ function genModel(vars){
   ].join('\n');
 }
 
-function genController(vars){
-  const cols=vars.map(v=>v.name).join(', ');
-  const vals=vars.map(v=>'@'+toP(v.name)).join(', ');
+function genController(vars,projName){
+  const ns=projName||'SmartFarmAPI';
+  // CRITICAL: SQL column names must exactly match CREATE TABLE column names (sanitized)
+  // C# property names use PascalCase version of sanitized name
+  // JSON keys from ESP must match SQL column names (sanitized original name)
+  const cols=vars.map(v=>'['+sanitizeName(v.name)+']').join(', ');
+  const vals=vars.map(v=>'@'+toP(sanitizeName(v.name))).join(', ');
   const addP=vars.map(v=>
-    '                cmd.Parameters.AddWithValue("@'+toP(v.name)+'", (object?)r.'+toP(v.name)+' ?? DBNull.Value);'
+    '                cmd.Parameters.AddWithValue("@'+toP(sanitizeName(v.name))+'", (object?)r.'+toP(sanitizeName(v.name))+' ?? DBNull.Value);'
   ).join('\n');
   return [
     'using System;',
@@ -184,9 +268,9 @@ function genController(vars){
     'using Microsoft.AspNetCore.Mvc;',
     'using Microsoft.Data.SqlClient;',
     'using Microsoft.Extensions.Configuration;',
-    'using SmartFarmAPI.Models;',
+    'using '+ns+'.Models;',
     '',
-    'namespace SmartFarmAPI.Controllers {',
+    'namespace '+ns+'.Controllers {',
     '    [ApiController, Route("api/[controller]")]',
     '    public class SensorReadingsController : ControllerBase {',
     '',
@@ -264,10 +348,24 @@ function genESP(analysis, origCode, ip, ssid, pass, minutes){
   if(setupR.full)globals=globals.replace(setupR.full,'');
   if(loopR.full) globals=globals.replace(loopR.full,'');
   globals=globals.trim();
+  // Fix: remove lone '/' lines that appear when stripping #include leaves orphaned slashes
+  // Also collapse multiple blank lines into one
+  globals=globals.split('\n')
+    .map(line=>line.trimEnd())
+    .filter((line,i,arr)=>{
+      // Remove lines that are ONLY a single slash (not //)
+      if(/^\/\s*$/.test(line))return false;
+      // Remove orphaned comment-only lines that are empty after stripping
+      return true;
+    })
+    .join('\n')
+    .replace(/\n{3,}/g,'\n\n') // collapse 3+ blank lines into 2
+    .trim();
   const loopBody=(loopR.body||'').replace(/\n?\s*delay\s*\(\s*\d+\s*\)\s*;/g,'').trim();
   const setupBody=setupR.body||'  Serial.begin(115200);';
 
-  const jLines=vars.map(v=>'  payload += "\\"'+v.name+'\\": " + String('+v.name+') + ",";').join('\n');
+  // JSON keys MUST match SQL column names exactly (sanitized)
+  const jLines=vars.map(v=>'  payload += "\\"'+sanitizeName(v.name)+'\\": " + String('+v.name+') + ",";').join('\n');
   const varList=vars.map(v=>'float '+v.name).join(', ');
   const callList=vars.map(v=>v.name).join(', ');
   const httpBegin=is86?'  WiFiClient client;\n  http.begin(client, API_URL);':'  http.begin(API_URL);';
@@ -1058,15 +1156,31 @@ function S_VS4({onNext,onBack,T}){
   );
 }
 
-function S_VS5({onNext,onBack,T}){
+function S_VS5({state,upd,onNext,onBack,T}){
   const Th=T||DARK;
+  const projName=state.projName||'SmartFarmAPI';
   return(
     <div>
-      <Title icon="⚙️" title="ضبط المشروع" sub="Project name: SmartFarmAPI | .NET 8.0" time="~1 دقيقة" T={Th}/>
+      <Title icon="⚙️" title="ضبط المشروع" sub="اكتب اسم المشروع أو اتركه SmartFarmAPI" time="~1 دقيقة" T={Th}/>
+
+      {/* Project name input */}
+      <div style={{background:Th.sf,border:'2px solid '+G+'40',borderRadius:11,padding:14,marginBottom:14}}>
+        <div style={{color:G,fontWeight:700,fontSize:13,marginBottom:8,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>📝 اسم المشروع في VS:</div>
+        <input value={projName} onChange={e=>{
+          // Only allow valid C# namespace chars
+          const v=e.target.value.replace(/[^a-zA-Z0-9_]/g,'');
+          upd('projName',v||'SmartFarmAPI');
+        }} placeholder="SmartFarmAPI"
+          style={{width:'100%',padding:'10px 13px',background:'#050b05',border:'2px solid '+G,borderRadius:9,color:G,fontSize:15,fontFamily:'monospace',outline:'none',boxSizing:'border-box'}}/>
+        <div style={{color:Th.mt,fontSize:11,marginTop:5,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>
+          ⚠️ أحرف إنجليزية وأرقام وunderscore فقط — بدون مسافات أو رموز. هيتحفظ تلقائياً في الكود.
+        </div>
+      </div>
+
       <div style={{marginTop:16}}>
         <Win title="Configure your new project" w={380}>
           <div style={{padding:14,background:'#f5f5f5'}}>
-            {[['Project name','SmartFarmAPI',true],['.NET Framework','.NET 8.0 (Long Term Support)',true]].map(([l,v,h])=>(
+            {[['Project name',projName,true],['.NET Framework','.NET 8.0 (Long Term Support)',true]].map(([l,v,h])=>(
               <div key={l} style={{marginBottom:8}}>
                 <div style={{fontSize:10,color:'#555',marginBottom:2}}>{l}</div>
                 <div style={{border:h?'3px solid #e81123':'1px solid #aaa',borderRadius:3,boxShadow:h?'0 0 0 3px #e8112330':''}}>
@@ -1079,7 +1193,7 @@ function S_VS5({onNext,onBack,T}){
             <div style={{display:'flex',justifyContent:'flex-end',marginTop:9}}><WBtn label="Create" primary red/></div>
           </div>
         </Win>
-        <RedArrow label='SmartFarmAPI | .NET 8.0 → Create'/>
+        <RedArrow label={projName+' | .NET 8.0 → Create'}/>
       </div>
       <NavRow onBack={onBack} onNext={onNext} T={Th}/>
     </div>
@@ -1139,9 +1253,10 @@ function S_LaunchSettings({onNext,onBack,T}){
 
 function S_API0({state,onNext,onBack,T}){
   const Th=T||DARK;
+  const proj=state.projName||'SmartFarmAPI';
   return(
     <div>
-      <Title icon="📄" title="1/4 — Program.cs" sub="استبدل كل الكود — 0.0.0.0 عشان الـ ESP يتصل" T={Th}/>
+      <Title icon="📄" title="1/4 — Program.cs" sub={'استبدل كل الكود — 0.0.0.0 عشان الـ ESP يتصل | مشروع: '+proj} T={Th}/>
       <Note T={Th}>💡 السطر المهم: UseUrls("http://0.0.0.0:5000") — بيقول للـ API يسمع من أي جهاز مش بس localhost</Note>
       <Steps items={API_STEPS[0]} T={Th}/>
       <CB code={genProgramCs()} fn="Program.cs" T={Th}/>
@@ -1157,12 +1272,14 @@ function S_API1({state,onNext,onBack,T}){
 function S_API2({state,onNext,onBack,T}){
   const Th=T||DARK;
   const vars=(state.analysis&&state.analysis.variables)||[];
-  return(<div><Title icon="🏗️" title="3/4 — Models/SensorReading.cs" sub="عمل فولدر Models" T={Th}/><Steps items={API_STEPS[2]} T={Th}/><CB code={genModel(vars)} fn="Models/SensorReading.cs" T={Th}/><NavRow onBack={onBack} onNext={onNext} T={Th}/></div>);
+  const proj=state.projName||'SmartFarmAPI';
+  return(<div><Title icon="🏗️" title="3/4 — Models/SensorReading.cs" sub={'عمل فولدر Models | '+proj} T={Th}/><Steps items={API_STEPS[2]} T={Th}/><CB code={genModel(vars,proj)} fn="Models/SensorReading.cs" T={Th}/><Note T={Th}>💡 كل property في الـ Model لازم يطابق اسم الـ column في SQL بالضبط — اتعمل تلقائياً</Note><NavRow onBack={onBack} onNext={onNext} T={Th}/></div>);
 }
 function S_API3({state,onNext,onBack,T}){
   const Th=T||DARK;
   const vars=(state.analysis&&state.analysis.variables)||[];
-  return(<div><Title icon="🎮" title="4/4 — SensorReadingsController.cs" sub="احذف WeatherForecastController" T={Th}/><Steps items={API_STEPS[3]} T={Th}/><CB code={genController(vars)} fn="Controllers/SensorReadingsController.cs" T={Th}/><NavRow onBack={onBack} onNext={onNext} T={Th}/></div>);
+  const proj=state.projName||'SmartFarmAPI';
+  return(<div><Title icon="🎮" title="4/4 — SensorReadingsController.cs" sub="احذف WeatherForecastController" T={Th}/><Steps items={API_STEPS[3]} T={Th}/><CB code={genController(vars,proj)} fn="Controllers/SensorReadingsController.cs" T={Th}/><Note T={Th}>💡 الـ Controller بيستقبل JSON من الـ ESP — أسماء المفاتيح في JSON لازم تطابق أسماء الـ columns في SQL</Note><NavRow onBack={onBack} onNext={onNext} T={Th}/></div>);
 }
 
 /* PHASE 5 — NETWORK SETUP (all from App2) ──────────────── */
@@ -1224,26 +1341,33 @@ function S_Net3({onNext,onBack,T}){
 function S_Net4({state,upd,onNext,onBack,T}){
   const Th=T||DARK;
   const[ipRaw,setIpRaw]=useState(state.ipRaw||'');
-  const[ipExtracted,setIpExtracted]=useState(state.localIP&&state.localIP!=='192.168.1.100:5000'?state.localIP.replace(':5000',''):'');
+  const[foundIPs,setFoundIPs]=useState([]);
+  const[selectedIP,setSelectedIP]=useState(state.localIP&&state.localIP!=='192.168.1.100:5000'?state.localIP.replace(':5000',''):'');
+  const[manualIP,setManualIP]=useState('');
+  const[showManual,setShowManual]=useState(false);
 
-  const extractAndNext=()=>{
-    const found=extractIPv4(ipRaw);
-    if(found){
-      setIpExtracted(found);
-      upd('localIP',found+':5000');
-      upd('ipRaw',ipRaw);
-      onNext();
-    }else{
-      const direct=ipRaw.trim();
-      if(/^\d+\.\d+\.\d+\.\d+$/.test(direct)){
-        setIpExtracted(direct);
-        upd('localIP',direct+':5000');
-        upd('ipRaw',ipRaw);
-        onNext();
-      }else{
-        alert('لم يتم العثور على IPv4 — تأكد من لصق النص كامل أو اكتب الـ IP مباشرة');
+  const doExtract=()=>{
+    const found=extractAllIPv4(ipRaw);
+    setFoundIPs(found);
+    if(found.length===1){setSelectedIP(found[0]);}
+    else if(found.length===0){
+      // Try to parse as raw IP
+      const direct=ipRaw.trim().replace(/\s+/g,'');
+      if(/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(direct)){
+        setFoundIPs([direct]);setSelectedIP(direct);
+      } else {
+        setFoundIPs([]);setSelectedIP('');
+        setShowManual(true);
       }
     }
+  };
+
+  const confirmAndNext=()=>{
+    const ip=selectedIP||manualIP.trim();
+    if(!ip)return;
+    upd('localIP',ip+':5000');
+    upd('ipRaw',ipRaw);
+    onNext();
   };
 
   return(
@@ -1255,24 +1379,72 @@ function S_Net4({state,upd,onNext,onBack,T}){
           <code style={{color:G,fontSize:18}}>ipconfig</code>
           <CopyBtn text="ipconfig" T={Th}/>
         </div>
-        <div style={{color:Th.mt,fontSize:13,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>انسخ كل النص اللي بيطلع أو اكتب الـ IPv4 Address مباشرة</div>
+        <div style={{color:Th.mt,fontSize:13,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>انسخ كل النص اللي بيطلع والصقه هنا:</div>
       </div>
+
       <div style={{marginBottom:14}}>
-        <label style={{color:Th.tx,fontWeight:700,display:'block',marginBottom:8,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>الصق هنا كل نتيجة ipconfig أو الـ IP مباشرة:</label>
-        <textarea value={ipRaw} onChange={e=>setIpRaw(e.target.value)}
+        <textarea value={ipRaw} onChange={e=>{setIpRaw(e.target.value);setFoundIPs([]);setSelectedIP('');}}
           placeholder={"الصق نتيجة ipconfig هنا...\nأو اكتب الـ IP مباشرة مثال: 192.168.137.1"}
-          style={{width:'100%',height:100,padding:10,background:'#050b05',border:'1px solid '+Th.bd,borderRadius:9,color:'#bbf7d0',fontSize:12,fontFamily:'monospace',lineHeight:1.5,resize:'vertical',outline:'none',boxSizing:'border-box'}}/>
+          style={{width:'100%',height:110,padding:10,background:'#050b05',border:'1px solid '+Th.bd,borderRadius:9,color:'#bbf7d0',fontSize:12,fontFamily:'monospace',lineHeight:1.5,resize:'vertical',outline:'none',boxSizing:'border-box'}}/>
+        <button onClick={doExtract} disabled={!ipRaw.trim()} style={{width:'100%',marginTop:8,background:'linear-gradient(135deg,'+G+','+GD+')',color:'#001a00',border:'none',borderRadius:8,padding:'10px',fontSize:14,fontWeight:800,cursor:ipRaw.trim()?'pointer':'not-allowed',fontFamily:'monospace',opacity:ipRaw.trim()?1:0.4}}>
+          🔍 استخرج الـ IP
+        </button>
       </div>
-      {ipExtracted&&(
-        <div style={{background:GF,border:'1px solid '+G+'40',borderRadius:8,padding:'10px 14px',marginBottom:12,fontFamily:'monospace',color:G,fontSize:14}}>
-          ✓ تم استخراج الـ IP: <strong>{ipExtracted}</strong> — هيتحفظ تلقائياً
+
+      {/* Show all found IPs as cards for user to pick */}
+      {foundIPs.length>0&&(
+        <div style={{background:Th.sf,border:'1px solid '+Th.bd,borderRadius:12,padding:14,marginBottom:14}}>
+          <div style={{color:G,fontWeight:700,fontSize:13,marginBottom:10,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>
+            {foundIPs.length===1?'✅ تم العثور على IP:':'🔎 تم العثور على أكتر من IP — اختار الصح:'}
+          </div>
+          {foundIPs.map(ip=>(
+            <div key={ip} onClick={()=>setSelectedIP(ip)}
+              style={{display:'flex',alignItems:'center',justifyContent:'space-between',background:selectedIP===ip?GF:Th.card,border:'2px solid '+(selectedIP===ip?G:Th.bd),borderRadius:9,padding:'10px 14px',marginBottom:8,cursor:'pointer',transition:'all .2s'}}>
+              <div style={{display:'flex',alignItems:'center',gap:10}}>
+                <div style={{width:16,height:16,borderRadius:'50%',background:selectedIP===ip?G:Th.bd,border:'2px solid '+(selectedIP===ip?G:Th.mt),flexShrink:0}}/>
+                <span style={{color:G,fontFamily:'monospace',fontSize:15,fontWeight:700}}>{ip}</span>
+              </div>
+              <span style={{color:Th.mt,fontSize:11,fontFamily:'"Cairo",sans-serif'}}>
+                {ip.startsWith('192.168.137')?'Hotspot IP ✓':ip.startsWith('192.168')?'WiFi IP':ip.startsWith('10.')?'Network IP':'IP'}
+              </span>
+            </div>
+          ))}
+          {foundIPs.length>1&&(
+            <Note type="w" T={Th}>⚠️ اختار الـ IP اللي تحت "Wireless LAN" مش "Ethernet" — لو بتستخدم Hotspot من اللابتوب ابحث عن 192.168.137.x</Note>
+          )}
         </div>
       )}
-      <div style={{background:'#fef08a10',border:'1px solid #fef08a40',borderRadius:10,padding:12,marginBottom:10}}>
+
+      {/* No IPs found — manual entry */}
+      {(showManual||foundIPs.length===0&&ipRaw.trim().length>10)&&foundIPs.length===0&&(
+        <div style={{background:'#fef08a10',border:'1px solid #fef08a40',borderRadius:12,padding:14,marginBottom:14}}>
+          <div style={{color:'#fef08a',fontWeight:700,marginBottom:8,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>⚠️ لم يتم العثور على IP — ادخله يدوياً:</div>
+          <input value={manualIP} onChange={e=>setManualIP(e.target.value)} placeholder="192.168.x.x"
+            style={{width:'100%',padding:'10px 12px',background:'#050b05',border:'1px solid #fef08a40',borderRadius:8,color:'#fef08a',fontSize:14,fontFamily:'monospace',outline:'none',boxSizing:'border-box'}}/>
+          <div style={{color:Th.mt,fontSize:12,marginTop:6,direction:'rtl',fontFamily:'"Cairo",sans-serif'}}>
+            ابحث عن "IPv4 Address" في نتيجة ipconfig واكتبه هنا
+          </div>
+        </div>
+      )}
+
+      {/* Confirmed IP display */}
+      {(selectedIP||manualIP.trim())&&(
+        <div style={{background:GF,border:'1px solid '+G+'40',borderRadius:8,padding:'12px 14px',marginBottom:12,display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+          <div>
+            <div style={{color:Th.mt,fontSize:11,fontFamily:'"Cairo",sans-serif',marginBottom:2}}>الـ IP المختار:</div>
+            <span style={{color:G,fontFamily:'monospace',fontSize:16,fontWeight:700}}>{selectedIP||manualIP.trim()}</span>
+            <span style={{color:Th.mt,fontFamily:'monospace',fontSize:13}}>:5000</span>
+          </div>
+          <span style={{fontSize:20}}>✅</span>
+        </div>
+      )}
+
+      <div style={{background:'#fef08a10',border:'1px solid #fef08a40',borderRadius:10,padding:12,marginBottom:14}}>
         <InfoRow icon="⚠️" text='ابحث عن IPv4 Address تحت "Wireless LAN adapter" — مش تحت Ethernet' warn T={Th}/>
-        <InfoRow icon="⚠️" text="لو بتستخدم Hotspot من اللابتوب نفسه: ابحث عن Local Area Connection* وخد الـ IP بتاعه" warn T={Th}/>
+        <InfoRow icon="⚠️" text="لو Hotspot من اللابتوب نفسه: ابحث عن Local Area Connection* وخد الـ IP 192.168.137.1" warn T={Th}/>
       </div>
-      <NavRow onBack={onBack} onNext={extractAndNext} disabled={!ipRaw.trim()} nextLabel="استخرج الـ IP ←" T={Th}/>
+
+      <NavRow onBack={onBack} onNext={confirmAndNext} disabled={!selectedIP&&!manualIP.trim()} nextLabel="تأكيد الـ IP ←" T={Th}/>
     </div>
   );
 }
@@ -1564,7 +1736,7 @@ const SCREENS=[
   {ph:8, C:S_Done},
 ];
 const TOTAL=SCREENS.length;
-const INIT={code:'',analysis:null,localIP:'192.168.1.100:5000',ipRaw:'',dbPass:'',wifiSSID:'',wifiPass:'',dbName:'SmartFarmDB',espMinutes:1};
+const INIT={code:'',analysis:null,localIP:'192.168.1.100:5000',ipRaw:'',dbPass:'',wifiSSID:'',wifiPass:'',dbName:'SmartFarmDB',espMinutes:1,projName:'SmartFarmAPI'};
 const LSK='sf_v3';
 
 /* ── MAIN APP ───────────────────────────────────────────── */
